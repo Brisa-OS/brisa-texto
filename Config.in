@@ -1,0 +1,11 @@
+config BR2_PACKAGE_BRISA_TEXTO
+	bool "brisa-texto (Copiar/Colar/Selecionar)"
+	depends on BR2_PACKAGE_XORG7
+	select BR2_PACKAGE_XLIB_LIBX11
+	select BR2_PACKAGE_XLIB_LIBXFIXES
+	select BR2_PACKAGE_XLIB_LIBXTST
+	select BR2_PACKAGE_XLIB_LIBXEXT
+	select BR2_PACKAGE_XLIB_LIBXI
+	select BR2_PACKAGE_CAIRO
+	help
+	  Área de transferência única e gesto de toque longo (barra Copiar/Colar/Selecionar) do Brisa OS.

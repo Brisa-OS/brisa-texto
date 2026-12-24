@@ -1,0 +1,18 @@
+# copiados (painel do histórico do copiar, brisa-texto 2.3) — catálogo "en" (texto em português<TAB>tradução)
+Copiados	Copied
+agora	now
+há %ld min	%ld min ago
+há %ld h	%ld h ago
+há %ld dia	%ld day ago
+há %ld dias	%ld days ago
+Últimos textos copiados	Recently copied texts
+Só na memória: somem ao desligar.	Memory only: gone when the tablet turns off.
+Limpar tudo	Clear all
+O serviço de copiar e colar não está rodando.	The copy and paste service is not running.
+Nada copiado ainda. Copie um texto em qualquer app.	Nothing copied yet. Copy some text in any app.
+no Colar	in Paste
+Apagar %d texto do histórico?	Delete %d text from the history?
+Apagar os %d textos do histórico?	Delete the %d texts from the history?
+A área de transferência também fica vazia.	The clipboard will be emptied too.
+Apagar	Delete
+Cancelar	Cancel
