@@ -123,7 +123,7 @@ static void roda(void) {
     { char l0[160] = ""; const char *q = strstr(tt_est_buf, "item 0 "); if (q) snprintf(l0, sizeof l0, "%.*s", (int)strcspn(q, "\n"), q);
       le_hist();
       tt_passo("C7", "painel abre e lista os 10 textos", tt_est_int("itens") == 10 && strstr(tt_est_buf, "item 0 texto final do teste") != NULL, "itens=%s «%s»; daemon: %d itens, 1º=«%.40s»", tt_est("itens"), l0, nh, nh ? H[0] : ""); }
-    if (getenv("COPIADOS_ATE_C7")) { tt_encerra(app); return tt_resumo(); }   /* rodada enxuta (22/12): só até o C7 */
+    if (getenv("COPIADOS_ATE_C7")) { tt_encerra(app); app = 0; manda(LIM, 0, 0); exit(tt_resumo()); }   /* rodada enxuta (22/12): só até o C7 (24/12: exit, roda() é void) */
     tt_png("painel");
     int r = alvos_pequenos(det, sizeof det);
     tt_passo("C8", "alvos de toque ≥ 44 px e dentro da tela", r == 0, "%s", det);
