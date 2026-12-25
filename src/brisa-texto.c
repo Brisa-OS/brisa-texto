@@ -1,5 +1,5 @@
 /*
- * brisa-texto 2.2 (19/12/2026) — Copiar/Colar/Selecionar do Brisa OS: UM daemon para o sistema todo.
+ * brisa-texto 2.4 (25/12/2026) — Copiar/Colar/Selecionar do Brisa OS: UM daemon para o sistema todo.
  * Substitui o area-transf (área de transferência) e o toque-longo (menu de toque longo).
  *
  * Área de transferência única
@@ -48,6 +48,12 @@
  *  Texto secreto (cofre de senhas): _BRISA_TEXTO_COPIA com l[0] = 1 (est_copia_secreta_dp, "--copia --secreto")
  *  vira o texto atual mas NÃO entra no histórico. Secreto VAZIO (21/12, C16): esvazia a área de transferência (o Brisa Senhas
  *  limpa a senha copiada depois de 30 s).
+ * 2.4 (25/12): (1) arrastar depois do toque longo seleciona também no GTK 2 (leafpad, mousepad…): o GDK 2 imita o
+ *  PointerMotionHint no cliente e, no toque, o X manda o movimento com Button1 antes do aperto; do 2º toque da vida da
+ *  janela em diante o GDK descartava todo o arrasto. Um Shift por ~6 quadros no começo do arrasto muda o estado do
+ *  ponteiro e o GDK volta a entregar (TEXTO_APPS, fora terminais). (2) alça do xterm/NetSurf e lupa do arrasto só com
+ *  a fila do toque vazia (antes o daemon ficava 1–2 s atrás do dedo). (3) avisos de dono do PRIMARY: só o último da
+ *  fila faz a busca. (4) palavra por teclado com sonda (Shift+→): no fim da palavra vai direto ao Ctrl+← (era ~1,6 s).
  * Custo: dorme em poll() sem prazo; só acorda com toque na tela, evento do X, durante o aviso/espera do toque
  * longo ou com as alças na tela (prazo de 60 s). Nenhum processo filho, nenhum timer em repouso.
  *   brisa-texto            daemon (.xinitrc)
@@ -336,47 +342,83 @@ static int com_palavra;   /* app que não está em TEXTO_APPS e o dedo não arra
 static cairo_surface_t *bsup; static cairo_t *bcr;
 static int pegou, terminal, nb, acoes[6], bx, by, bw, bh, ox, oy;
 static const char *brot[6], *bcor[6];
+static int bmax, ja_tudo;   /* largura máxima usada na medida (a mesma no desenho); "Selecionar tudo" acabou de ser feito */
 static void desenha_barra(int apertado) {
     tema_carrega();
-    cairo_set_operator(bcr, CAIRO_OPERATOR_SOURCE); est_cor(bcr, T.lateral, 1); cairo_paint(bcr); cairo_set_operator(bcr, CAIRO_OPERATOR_OVER);
-    est_cor(bcr, T.destaque, 1); cairo_set_line_width(bcr, 2); cairo_rectangle(bcr, 1, 1, bw - 2, bh - 2); cairo_stroke(bcr);
+    /* 25/12 (menu de texto): a pílula do est_barra desenha o próprio fundo; os cantos fora dela são recortados (XShape) */
+    cairo_set_operator(bcr, CAIRO_OPERATOR_SOURCE); est_cor(bcr, EST_98 ? T.cartao : T.escuro ? T.cartao : T.barra, 1); cairo_paint(bcr); cairo_set_operator(bcr, CAIRO_OPERATOR_OVER);
     zonas_limpa();
     int ids[6]; for (int i = 0; i < nb; i++) ids[i] = i;
-    est_barra(bcr, bcr, 0, 0, bw + 1, nb, brot, bcor, ids, apertado, NULL, NULL);
+    est_barra(bcr, bcr, 0, 0, bmax, nb, brot, bcor, ids, apertado, NULL, NULL);
     cairo_surface_flush(bsup); XFlush(d);
 }
-/* cx = centro; topo = alto da seleção (a barra fica acima); baixo = embaixo das alças (se não couber em cima) */
+static void recorta_pilula(Window j, int w_, int h_) {   /* forma da janela = retângulo de cantos redondos (raio do tema) */
+    int r = EST_RAIO < 0.05 ? 0 : (int)(12 * EST_RAIO + 0.5);
+    if (r > h_ / 2) r = h_ / 2;
+    if (r < 1) return;
+    Pixmap m = XCreatePixmap(d, j, w_, h_, 1); GC g = XCreateGC(d, m, 0, NULL);
+    XSetForeground(d, g, 0); XFillRectangle(d, m, g, 0, 0, w_, h_);
+    XSetForeground(d, g, 1);
+    XFillRectangle(d, m, g, r, 0, w_ - 2 * r, h_); XFillRectangle(d, m, g, 0, r, w_, h_ - 2 * r);
+    XFillArc(d, m, g, 0, 0, 2 * r, 2 * r, 0, 360 * 64); XFillArc(d, m, g, w_ - 2 * r - 1, 0, 2 * r, 2 * r, 0, 360 * 64);
+    XFillArc(d, m, g, 0, h_ - 2 * r - 1, 2 * r, 2 * r, 0, 360 * 64); XFillArc(d, m, g, w_ - 2 * r - 1, h_ - 2 * r - 1, 2 * r, 2 * r, 0, 360 * 64);
+    XShapeCombineMask(d, j, ShapeBounding, 0, 0, m, ShapeSet);
+    XFreeGC(d, g); XFreePixmap(d, m);
+}
+/* cx = centro; topo = alto da seleção (a barra fica acima); baixo = embaixo das alças (se não couber em cima).
+   25/12 (menu de texto, docs/36): só as ações possíveis — sem seleção não há Recortar/Copiar; sem nada para colar
+   não há Colar; logo depois de "Selecionar tudo" ele some. Ordem do Android/iOS: Recortar · Copiar · Colar ·
+   Selecionar tudo · Mais…. Lugar: acima; sem espaço, abaixo das alças — nunca na faixa física de baixo nem além da
+   janela do app (que encolhe acima do teclado virtual). */
 static void abre_barra(int cx, int topo, int baixo, int term) {
     terminal = term; nb = 0;
+    int colar = (texto && ntexto) || XGetSelectionOwner(d, CLIPBOARD) != None;
     if (com_palavra) acoes[nb++] = A_PALAVRA;
-    if (!term) acoes[nb++] = A_TUDO;
-    acoes[nb++] = A_COPIAR;
-    if (!term) acoes[nb++] = A_RECORTAR;
-    acoes[nb++] = A_COLAR; acoes[nb++] = A_MAIS;
-    for (int i = 0; i < nb; i++) {
-        brot[i] = _(ROT[acoes[i]]);
-        bcor[i] = acoes[i] == A_COLAR ? T.ok : acoes[i] == A_MAIS || acoes[i] == A_TUDO || acoes[i] == A_PALAVRA ? "#5b7894" : T.destaque;
-    }
-    int W, H; tela(&W, &H);
+    else { if (!term) acoes[nb++] = A_RECORTAR; acoes[nb++] = A_COPIAR; }
+    if (colar) acoes[nb++] = A_COLAR;
+    if (!term && !ja_tudo) acoes[nb++] = A_TUDO;
+    acoes[nb++] = A_MAIS;
+    tema_carrega();
+    for (int i = 0; i < nb; i++) { brot[i] = _(ROT[acoes[i]]); bcor[i] = T.destaque; }
+    int W, H; tela(&W, &H); est_tela(W, H);
+    bmax = W - 8;
     cairo_surface_t *ms = cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1); cairo_t *mc = cairo_create(ms);
-    double fw, fh; est_barra(NULL, mc, 0, 0, W - 8, nb, brot, bcor, NULL, -1, &fw, &fh); cairo_destroy(mc); cairo_surface_destroy(ms);
+    double fw, fh; est_barra(NULL, mc, 0, 0, bmax, nb, brot, bcor, NULL, -1, &fw, &fh); cairo_destroy(mc); cairo_surface_destroy(ms);
     bw = (int)fw; bh = (int)fh;
-    bx = cx - bw / 2; by = topo - bh - 14;   /* acima da seleção (o dedo e as alças ficam embaixo) */
-    if (by < 2) by = baixo + 10;
+    int lim_cima = 2, lim_baixo = H - 4;
+    if (app_win) {   /* a janela do app (encolhe acima do teclado virtual): a barra não passa do fim dela */
+        XWindowAttributes a; int ax, ay; Window ch;
+        if (XGetWindowAttributes(d, app_win, &a) && XTranslateCoordinates(d, app_win, raiz, 0, 0, &ax, &ay, &ch) && ay + a.height < lim_baixo && ay + a.height > H / 3)
+            lim_baixo = ay + a.height;
+    }
+    int faixa = !strcmp(EST_ROTACAO, "normal") || !EST_ROTACAO[0] ? H - est_faixa_px() : H;   /* faixa física de baixo */
+    bx = cx - bw / 2; by = topo - bh - 12;   /* acima da seleção (o dedo e as alças ficam embaixo) */
+    if (by < lim_cima) {
+        int b2 = baixo + 10;
+        by = b2 + bh <= lim_baixo && b2 + bh <= faixa ? b2 : lim_cima;   /* abaixo das alças; sem lugar: no alto, por cima */
+    }
     if (bx < 4) bx = 4;
     if (bx + bw > W - 4) bx = W - 4 - bw;
-    if (by + bh > H - 4) by = H - 4 - bh;
+    if (by + bh > lim_baixo) by = lim_baixo - bh;
+    if (by < lim_cima) by = lim_cima;
     barra = nova_janela(bx, by, bw, bh); XStoreName(d, barra, "brisa-texto barra");
+    recorta_pilula(barra, bw, bh);
     suja(bx, by, bw, bh);
     XSelectInput(d, barra, ExposureMask | ButtonPressMask | ButtonReleaseMask);
     XMapRaised(d, barra);
     bsup = cairo_xlib_surface_create(d, barra, DefaultVisual(d, scr), bw, bh); bcr = cairo_create(bsup);
     desenha_barra(-1); aberta = 1; pegou = 0;
-    {   /* botões na tela (para o brisa-texto-teste): "ação x y w h" por linha, coordenadas da tela */
+    {   /* botões na tela (para o brisa-texto-teste): "ação x y w h" por linha, coordenadas da tela; a zona de toque
+           (o item + 6 px de folga do zona()) cortada pela janela da barra, que é o que o dedo alcança de fato */
         char b[512]; int n = 0;
-        for (int i = 0; i < est_nz && n < (int)sizeof b - 48; i++)
-            n += snprintf(b + n, sizeof b - n, "%d %d %d %d %d\n", acoes[est_z[i].id], bx + (int)est_z[i].x + 6, by + (int)est_z[i].y + 6,
-                          (int)est_z[i].w - 12, (int)est_z[i].h - 12);
+        for (int i = 0; i < est_nz && n < (int)sizeof b - 48; i++) {
+            int x0 = (int)est_z[i].x, y0 = (int)est_z[i].y, x1 = (int)(est_z[i].x + est_z[i].w), y1 = (int)(est_z[i].y + est_z[i].h);
+            if (x0 < 0) x0 = 0;
+            if (y0 < 0) y0 = 0;
+            if (x1 > bw) x1 = bw;
+            if (y1 > bh) y1 = bh;
+            n += snprintf(b + n, sizeof b - n, "%d %d %d %d %d\n", acoes[est_z[i].id], bx + x0, by + y0, x1 - x0, y1 - y0);
+        }
         XChangeProperty(d, barra, BOTOES_ATOM, XA_STRING, 8, PropModeReplace, (unsigned char *)b, n);
     }
 }
@@ -633,10 +675,12 @@ static void poe_selecao(void) {   /* alças nas pontas + barra acima */
     abre_barra(cx, p0y - p0h, baixo, sel_term);
     sel_ate = agora_ms() + SEL_MS;
 }
-static void termina_selecao(void) {
+#define termina_selecao() termina_selecao_(__LINE__)
+static void termina_selecao_(int linha) {
+    if (getenv("BRISA_TEXTO_DEBUG")) fprintf(stderr, "%ld termina_selecao (linha %d)\n", agora_ms(), linha);
     esconde_alcas(); esconde_lupa(); fecha_barra();
     if (presa && fd_toque >= 0) ioctl(fd_toque, EVIOCGRAB, 0);
-    presa = sel_ativa = 0; sel_ate = 0; com_palavra = 0; tec_arr = 0;
+    presa = sel_ativa = 0; sel_ate = 0; com_palavra = 0; tec_arr = 0; ja_tudo = 0;
     if (base) { XDestroyImage(base); base = NULL; }
     XFlush(d);
 }
@@ -729,23 +773,32 @@ static int contem(int x, int y) {   /* o realce da palavra (uma linha: a da pont
     return y >= p1y - p1h - 6 && y <= p1y + 6 && x >= ini - 6 && x <= p1x + 6;
 }
 /* palavra sob o dedo por teclado. 1 = marcou e cobre o dedo; 2 = marcou outra coisa; 0 = nada realçou */
+static int eh_letra(unsigned char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80; }
 static int palavra_teclado(int x, int y) {
     foca_app();
     clique(1, x, y, 1); usleep(150000);   /* cursor no ponto (o toque longo pode ter arrastado uma ou duas letras) */
-    captura_base();                       /* "antes" sem seleção e sem o anel (restos do anel viravam "realce") */
-    teclas(XK_Control_L, 0, XK_Right, 1); teclas(XK_Control_L, 0, XK_Left, 1); teclas(XK_Control_L, XK_Shift_L, XK_Right, 1);
-    barreira();
-    int ok = acha_pontas(), palavra = barr_txt[0] && !strchr(barr_txt, '\n');   /* palavra não tem quebra de linha */
-    fprintf(stderr, "brisa-texto: palavra A (%d,%d): «%.30s» %s %d,%d–%d,%d\n", x, y, barr_txt, ok ? "realce" : "nada", p0x, p0y, p1x, p1y);
-    if (ok && palavra && contem(x, y)) return 1;
-    usleep(300000);                      /* o próximo clique não pode virar clique duplo */
-    clique(1, x, y, 1); usleep(150000);   /* o cursor estava no fim da palavra: ← primeiro */
-    captura_base();
-    teclas(XK_Control_L, 0, XK_Left, 1); teclas(XK_Control_L, XK_Shift_L, XK_Right, 1);
-    barreira();
-    ok = acha_pontas();
-    fprintf(stderr, "brisa-texto: palavra B: «%.30s» %s %d,%d–%d,%d\n", barr_txt, ok ? "realce" : "nada", p0x, p0y, p1x, p1y);
-    return ok ? (contem(x, y) ? 1 : 2) : 0;
+    /* 2.4 (25/12): SONDA — o que vem depois do cursor (Shift+→ e lê o PRIMARY). Letra: o cursor está no começo ou no
+       meio da palavra → Ctrl+→ Ctrl+← Ctrl+Shift+→. Espaço/fim de linha/nada: está no FIM da palavra → Ctrl+←
+       Ctrl+Shift+→. Antes tentava sempre o 1º jeito e, no fim da palavra, ele marcava a palavra SEGUINTE; a 2ª
+       tentativa (com 0,3 s de espera contra o clique duplo) levava a seleção a ~1,6 s depois de soltar o dedo. */
+    teclas(XK_Shift_L, 0, XK_Right, 1); barreira();
+    int dentro = barr_txt[0] && eh_letra((unsigned char)barr_txt[0]);
+    if (barr_txt[0]) { teclas(0, 0, XK_Left, 1); ping(); }   /* ← sem Shift: o GTK volta à ponta da seleção = o ponto */
+    for (int k = 0; k < 2; k++) {
+        int jeito_a = (k == 0) == dentro;   /* 1º o jeito da sonda; o outro só se ele não cobrir o dedo */
+        if (k) { usleep(300000); clique(1, x, y, 1); usleep(150000); }   /* o novo clique não pode virar clique duplo */
+        captura_base();                       /* "antes" sem seleção e sem o anel (restos do anel viravam "realce") */
+        if (jeito_a) { teclas(XK_Control_L, 0, XK_Right, 1); teclas(XK_Control_L, 0, XK_Left, 1); }
+        else teclas(XK_Control_L, 0, XK_Left, 1);
+        teclas(XK_Control_L, XK_Shift_L, XK_Right, 1);
+        barreira();
+        int ok = acha_pontas(), palavra = barr_txt[0] && !strchr(barr_txt, '\n');   /* palavra não tem quebra de linha */
+        fprintf(stderr, "brisa-texto: palavra %s%s (%d,%d): «%.30s» %s %d,%d–%d,%d\n", jeito_a ? "A" : "B", k ? " (2ª)" : "", x, y, barr_txt,
+                ok ? "realce" : "nada", p0x, p0y, p1x, p1y);
+        if (ok && palavra && contem(x, y)) return 1;
+        if (k) return ok ? (contem(x, y) ? 1 : 2) : 0;
+    }
+    return 0;
 }
 /* medidas para converter o arrasto em teclas: altura da linha e largura média da letra da seleção atual */
 static void mede_letras(void) {
@@ -833,6 +886,7 @@ static void executa(int acao) {
     if (acao == A_TUDO || acao == A_PALAVRA) {   /* Ctrl+A / toque duplo e as alças vão para as pontas (o toque continua preso) */
         esconde_alcas(); fecha_barra(); usleep(60000); com_palavra = 0;
         if (acao == A_TUDO) tecla(XK_Control_L, XK_a); else clique(1, ox, oy, 2);
+        ja_tudo = acao == A_TUDO;
         usleep(150000);
         if (acao == A_PALAVRA) { entra_selecao(ox, oy, ox + 24, oy, mapa_ok == 1); return; }
         entra_selecao(jx + 8, jy + 8, jx + jw - 8, jy + jh - 30, mapa_ok == 1);
@@ -897,6 +951,16 @@ static int modo_copia(int secreto) {
 }
 
 
+/* há outro aviso de dono novo do PRIMARY na fila? (o predicado nunca tira nada da fila) */
+static int ev_fx, ev_tem;
+static Bool tem_outro_primary(Display *dp, XEvent *e, XPointer a) {
+    (void)dp; (void)a;
+    if (e->type == ev_fx + XFixesSelectionNotify) {
+        XFixesSelectionNotifyEvent *n = (XFixesSelectionNotifyEvent *)e;
+        if (n->selection == XA_PRIMARY && n->owner != None && n->owner != w) ev_tem = 1;
+    }
+    return False;
+}
 static void xt_mov(int x, int y) { XTestFakeMotionEvent(d, scr, x, y, 0); }
 static void xt_bot(int b, int apertado) { XTestFakeButtonEvent(d, b, apertado ? True : False, 0); }
 static void xt_shift(int apertado) { KeyCode k = XKeysymToKeycode(d, XK_Shift_L); if (k) XTestFakeKeyEvent(d, k, apertado ? True : False, 0); }
@@ -928,6 +992,7 @@ int main(int argc, char **argv) {
     idioma_inicia("brisa-texto");
     int ligado = 1, tocando = 0, disparou = 0, cancelado = 0, arrastou = 0, x0 = 0, y0 = 0, x = 0, y = 0, aperto = -1;
     int fxr = 0, fyr = 0;                       /* ponto bruto do disparo */
+    int empurra = 0, alc_pend = 0, lupa_pend = 0;                            /* 2.4: quadros que faltam para soltar o Shift do arrasto (GTK 2) */
     int px = 0, py = 0, nativo = 0, term = 0, txt = 0;   /* ponto (tela) e tipo do app no disparo */
     int modo = 0, alc = 0, ofx = 0, ofy = 0, tpx = 0, tpy = 0, sx = 0, sy = 0;   /* toque preso: 1 barra, 2 alça, 3 repasse */
     long t0 = 0, t_soltou = 0;
@@ -946,6 +1011,14 @@ int main(int argc, char **argv) {
                     if (texto && n->subtype != XFixesSetSelectionOwnerNotify && XGetSelectionOwner(d, n->selection) == None)
                         XSetSelectionOwner(d, n->selection, w, CurrentTime);
                     continue;
+                }
+                /* 2.4 (25/12): PRIMARY só pelo ÚLTIMO aviso da fila. O GTK reafirma o PRIMARY a cada mudança da seleção:
+                   refazer a seleção por teclado (alça por teclado: Shift+→ × nº de letras) gerava dezenas de avisos e uma
+                   busca (ida e volta ao app) para cada um; o daemon ficava ~0,5 s sem ler o toque e o arrasto da alça só
+                   andava depois de soltar. A CLIPBOARD não: cada Copiar entra no histórico. */
+                if (n->selection == XA_PRIMARY) {
+                    XEvent tmp; ev_fx = fx; ev_tem = 0; XCheckIfEvent(d, &tmp, tem_outro_primary, NULL);
+                    if (ev_tem) continue;
                 }
                 if (busca(n->selection)) {
                     XSetSelectionOwner(d, n->selection == XA_PRIMARY ? CLIPBOARD : XA_PRIMARY, w, CurrentTime);
@@ -1058,7 +1131,7 @@ int main(int argc, char **argv) {
                         long d1 = (long)(sx - p1x) * (sx - p1x) + (long)(sy - p1y - 15) * (sy - p1y - 15);
                         if (d0 <= 40 * 40 || d1 <= 40 * 40) m = d1 < d0 ? 1 : 0;
                         if (m >= 0) {   /* arrastar a alça m: o app estende a seleção */
-                            modo = 2; alc = m; fecha_barra();
+                            modo = 2; alc = m; fecha_barra(); ja_tudo = 0;
                             int hx = m ? p1x : p0x, hy = m ? p1y : p0y, hh = m ? p1h : p0h;
                             ofx = hx - sx; ofy = hy - hh / 2 - 1 - sy;   /* o ponto do texto fica acima da alça */
                             tpx = sx + ofx; tpy = sy + ofy;
@@ -1083,7 +1156,7 @@ int main(int argc, char **argv) {
                     else if (modo == 2) {
                         tpx = sx + ofx; tpy = sy + ofy;
                         if (tec_arr) tec_pend = 1;   /* as teclas vão depois de ler tudo o que chegou (tec_move é lento) */
-                        else { xt_mov(tpx, tpy); move_alca(alc, tpx, tpy + (alc ? p1h : p0h) / 2 + 1); atualiza_lupa(tpx, tpy, 0); }
+                        else alc_pend = 1;   /* 2.4: o ponteiro, a alça e a lupa vão depois de ler tudo o que chegou */
                     } else if (modo == 3) { xt_mov(sx, sy); XFlush(d); }
                 }
                 if (subiu) {
@@ -1091,14 +1164,16 @@ int main(int argc, char **argv) {
                     if (modo == 1) { int z = zona_em(sx - bx, sy - by); if (z >= 0 && z == aperto) executa(acoes[z]); else if (aberta) desenha_barra(-1); aperto = -1; }
                     else if (modo == 2) {
                         if (tec_arr) { fprintf(stderr, "brisa-texto: soltou a alça %d em %d,%d\n", alc, tpx, tpy); for (int i = 0; i < 16; i++) { tec_t = med_t = 0; if (!tec_move(tpx, tpy, alc)) break; } }   /* até chegar ao dedo */
-                        else if (sel_term) xt_bot(3, 0); else { xt_bot(1, 0); xt_shift(0); }
+                        else { alc_pend = 0; xt_mov(tpx, tpy); if (sel_term) xt_bot(3, 0); else { xt_bot(1, 0); xt_shift(0); } }
                         XFlush(d); esconde_lupa(); esconde_alcas(); usleep(120000);
-                        int q0x = p0x, q0y = p0y, q1x = p1x, q1y = p1y;
-                        if (!acha_pontas()) {   /* o app não mostrou: a alça fica onde o dedo soltou */
+                        int q0x = p0x, q0y = p0y, q1x = p1x, q1y = p1y; long tq = agora_ms();
+                        int achou = acha_pontas();
+                        if (!achou) {   /* o app não mostrou: a alça fica onde o dedo soltou */
                             p0x = q0x; p0y = q0y; p1x = q1x; p1y = q1y;
                             if (alc) { p1x = tpx; p1y = tpy + p1h / 2 + 1; } else { p0x = tpx; p0y = tpy + p0h / 2 + 1; }
                         }
                         poe_selecao(); tec_arr = 0;
+                        fprintf(stderr, "brisa-texto: alça %d solta: pontas %s %d,%d–%d,%d (%ld ms)\n", alc, achou ? "medidas" : "estimadas", p0x, p0y, p1x, p1y, agora_ms() - tq);
                     } else if (modo == 3) { xt_bot(1, 0); XFlush(d); termina_selecao(); }
                     modo = 0;
                 }
@@ -1109,15 +1184,22 @@ int main(int argc, char **argv) {
             else if (tocando) {
                 if (!disparou && !cancelado && (abs(x - x0) > TOLERANCIA || abs(y - y0) > TOLERANCIA)) cancelado = 1;   /* arrastou antes: não é toque longo */
                 if (disparou && !nativo && ligado) {
-                    if (!arrastou && (abs(x - fxr) > TOLERANCIA / 2 || abs(y - fyr) > TOLERANCIA / 2)) { arrastou = 1; esconde_anel(); }
-                    if (arrastou) {   /* o app seleciona arrastando; a lupa mostra o que está sob o dedo */
-                        Window rr, ff; int qx, qy, wx, wy; unsigned mm;
-                        if (XQueryPointer(d, raiz, &rr, &ff, &qx, &qy, &wx, &wy, &mm)) atualiza_lupa(qx, qy, 0);
-                    }
+                    if (!arrastou && (abs(x - fxr) > TOLERANCIA / 2 || abs(y - fyr) > TOLERANCIA / 2)) {
+                        arrastou = 1; esconde_anel();
+                        /* 2.4 (25/12): o GTK 2 só seleciona arrastando o PRIMEIRO toque da vida da janela. Ele imita o
+                           PointerMotionHint no próprio cliente (gdkwindow.c: depois de um movimento "hint" descarta os
+                           seguintes até o estado do ponteiro ou o botão mudarem) e, no toque, o X manda o movimento com
+                           Button1 ANTES do aperto: no aperto nada muda (botão 1 de novo, Button1 já no estado) e todo o
+                           arrasto é descartado — o cursor fica onde o dedo desceu. Um Shift apertado por alguns quadros
+                           muda o estado do ponteiro no próximo movimento: o GTK volta a entregar e o arrasto seleciona. */
+                        if (txt && !term) { xt_shift(1); XSync(d, False); empurra = 6; }
+                    } else if (empurra > 0 && --empurra == 0) { xt_shift(0); XFlush(d); }
+                    if (arrastou) lupa_pend = 1;   /* o app seleciona arrastando; a lupa (depois de ler a fila) mostra o que está sob o dedo */
                 }
             }
             if (subiu) {
                 tocando = 0; t_soltou = agora_ms();
+                if (empurra > 0) { empurra = 0; xt_shift(0); XFlush(d); }
                 if (disparou && !nativo && ligado) {   /* soltou depois do toque longo: palavra (sem arrasto), alças e barra */
                     esconde_anel(); esconde_lupa();
                     botoes_soltos(300);
@@ -1142,6 +1224,7 @@ int main(int argc, char **argv) {
                         else if (arrastou) usleep(60000);
                         entra_selecao(px, py, arrastou ? qx : px + 24, arrastou ? qy : py, ok);
                         if (sel_teclas) mede_letras();
+                        fprintf(stderr, "brisa-texto: seleção na tela %ld ms depois de soltar (%s)\n", agora_ms() - t_soltou, arrastou ? "arrasto" : marcou ? "palavra por teclado" : "toque duplo");
                     }
                 }
                 disparou = 0;
@@ -1150,6 +1233,22 @@ int main(int argc, char **argv) {
         }
         /* arrasto por teclado: só com a fila do toque vazia (medir na tela leva dezenas de ms; senão a fila do
            evdev enchia, o "soltou" se perdia e a alça ficava presa) */
+        /* 2.4 (25/12): alça do xterm/NetSurf e lupa do arrasto também só com a fila vazia. Antes cada quadro do toque
+           (~60/s) fazia XGetImage + cairo da lupa (dezenas de ms no A13): o daemon ficava 1–2 s atrás do dedo e o
+           "soltou" chegava tarde (X2: alças e barra só apareciam depois que o teste já tinha olhado) */
+        if ((alc_pend || lupa_pend) && fd_toque >= 0) {
+            struct pollfd q = {fd_toque, POLLIN, 0};
+            if (poll(&q, 1, 0) == 0) {
+                if (alc_pend && presa && modo == 2 && tocando && !tec_arr) {
+                    xt_mov(tpx, tpy); move_alca(alc, tpx, tpy + (alc ? p1h : p0h) / 2 + 1); atualiza_lupa(tpx, tpy, 0);
+                }
+                if (lupa_pend && tocando && disparou && arrastou && !presa) {
+                    Window rr, ff; int qx, qy, wx, wy; unsigned mm;
+                    if (XQueryPointer(d, raiz, &rr, &ff, &qx, &qy, &wx, &wy, &mm)) atualiza_lupa(qx, qy, 0);
+                }
+                alc_pend = lupa_pend = 0;
+            }
+        }
         if (tec_pend && presa && modo == 2 && tocando && tec_arr) {
             struct pollfd q = {fd_toque, POLLIN, 0};
             if (poll(&q, 1, 0) == 0) { tec_pend = 0; tec_move(tpx, tpy, alc); }

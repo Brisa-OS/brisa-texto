@@ -127,14 +127,21 @@ static void zona_l(double x, double y, double w, double h, int id) {
 static void publica(void) {
     if (!tu_estado_abre("COPIADOS_ESTADO")) return;
     FILE *f = tu_est_f;
-    { int ox = 0, oy = 0; Window ch; XTranslateCoordinates(d, win, DefaultRootWindow(d), 0, 0, &ox, &oy, &ch); fprintf(f, "origem=%d %d\n", ox, oy); }
+    { int ox = 0, oy = 0; Window ch; if (d) XTranslateCoordinates(d, win, DefaultRootWindow(d), 0, 0, &ox, &oy, &ch); fprintf(f, "origem=%d %d\n", ox, oy); }
     fprintf(f, "W=%d\nH=%d\nitens=%d\nsem_daemon=%d\ndialogo=%d\nrol=%.0f\ngeracao=%ld\nescolhido=%d\nteclado=0\n", W, H, n, sem_daemon, dlg, rol, ger, escolhido);
     for (int i = 0; i < n; i++) { char p[200]; previa(txt[i], p, sizeof p); fprintf(f, "item %d %s\n", i, p); }
     tu_estado_fecha();
 }
+/* F6 (24/12): frase que quebra em até maxl linhas, linha de base da 1ª em "base"; devolve a altura EXTRA (0 = uma linha) */
+static double frase(const char *s, double x, double base, double w, double tam, int neg, int maxl, int alinh) {
+    double px = tam * EST_FONTE, x0 = alinh == 1 ? x - w / 2 : x;
+    return est_texto_caixa(cr, s, x0, base - px * 0.95, w, tam, neg, maxl, alinh) - est_entrelinha(tam);
+}
+static int linhas_de(const char *s, double w, double tam, int neg, int maxl) { char l[8][160]; return est_quebra(cr, s, w, tam, neg, l, maxl); }
 static void desenha(void) {
     if (!cr) return;
-    if (idioma_confere()) est_janela_app(d, win, _("Copiados"), "copiados");
+    double kf = EST_FONTE > 1 ? EST_FONTE : 1;   /* F6: cartões crescem com o texto */
+    if (idioma_confere() && d) est_janela_app(d, win, _("Copiados"), "copiados");
     cairo_push_group(cr); zonas_limpa(); tema_carrega(); est_fundo(cr, W, H);
     double m = 10, bh = 52, y = 8;
     est_cor(cr, T.barra, 1); cairo_rectangle(cr, 0, 0, W, bh + 16); cairo_fill(cr);
@@ -145,7 +152,7 @@ static void desenha(void) {
     est_texto(cr, _("Só na memória: somem ao desligar."), m + 6, y + 44, 12.5, 0, 0, W - 3 * m - lw - 6);
     if (n) { est_pilula(cr, W - m - lw, y, lw, bh, _("Limpar tudo"), T.perigo, 0, 15); zona(W - m - lw, y, lw, bh, Z_LIMPAR); }
     y = bh + 16 + 8;
-    double area = H - y, ih = 92;
+    double area = H - y, ih = 92 * kf;
     double maxrol = n * ih - area + 8; if (maxrol < 0) maxrol = 0;
     if (rol > maxrol) rol = maxrol;
     if (rol < 0) rol = 0;
@@ -153,7 +160,7 @@ static void desenha(void) {
     zona(0, y, W, area, Z_LISTA); zc0 = y; zc1 = y + area;
     if (!n) {
         est_cor(cr, T.texto2, 1);
-        est_texto(cr, sem_daemon ? _("O serviço de copiar e colar não está rodando.") : _("Nada copiado ainda. Copie um texto em qualquer app."), W / 2.0, y + 60, 16, 0, 1, W - 40);
+        frase(sem_daemon ? _("O serviço de copiar e colar não está rodando.") : _("Nada copiado ainda. Copie um texto em qualquer app."), W / 2.0, y + 60, W - 40, 16, 0, 3, 1);
     }
     for (int k = 0; k < n; k++) {
         double iy = y + k * ih - rol;
@@ -163,11 +170,11 @@ static void desenha(void) {
         char p[1100], l1[600], l2[600]; previa(txt[k], p, sizeof p);
         char q[40]; quando(idade[k], q, sizeof q);
         int eh_atual = atual && !strcmp(atual, txt[k]);
-        est_cor(cr, T.texto2, 1); double qw = est_texto(cr, q, m + cw - 14, iy + 24, 12, 0, 2, 140);
-        if (eh_atual) { est_cor(cr, T.ok, 1); est_texto(cr, _("no Colar"), m + cw - 22 - qw, iy + 24, 12, 1, 2, 140); }
+        est_cor(cr, T.texto2, 1); double qw = est_rotulo(cr, q, m + cw - 14, iy + 24 * kf, 140, 12, 0, 2);
+        if (eh_atual) { est_cor(cr, T.ok, 1); est_rotulo(cr, _("no Colar"), m + cw - 22 - qw, iy + 24 * kf, 140, 12, 1, 2); }
         duas_linhas(p, 15, cw - 32 - (eh_atual ? 110 : 0) - qw, l1, l2, sizeof l1);
-        est_cor(cr, T.texto, 1); est_texto(cr, l1, m + 16, iy + 30, 15, 0, 0, cw - 40 - qw - (eh_atual ? 90 : 0));
-        if (l2[0]) { est_cor(cr, T.texto2, 1); est_texto(cr, l2, m + 16, iy + 58, 15, 0, 0, cw - 32); }
+        est_cor(cr, T.texto, 1); est_rotulo(cr, l1, m + 16, iy + 30 * kf, cw - 40 - qw - (eh_atual ? 90 : 0), 15, 0, 0);
+        if (l2[0]) { est_cor(cr, T.texto2, 1); est_rotulo(cr, l2, m + 16, iy + 58 * kf, cw - 32, 15, 0, 0); }
         zona_l(m, iy, cw, ih - 8, Z_ITEM + k);
         double lx = m + cw + 8;
         est_ret(cr, lx, iy, 56, ih - 8, 14); est_cor(cr, T.lateral, 1); cairo_fill(cr); icone_lixeira(lx + 28, iy + (ih - 8) / 2, 26, T.perigo);
@@ -176,17 +183,21 @@ static void desenha(void) {
     cairo_restore(cr);
     if (dlg) {
         cairo_rectangle(cr, 0, 0, W, H); cairo_set_source_rgba(cr, 0, 0, 0, 0.5); cairo_fill(cr);
+        if (est_tlog_ok) est_tlog(cr, "⧉camada", 0, 0, 0, 0, 0, 0, 0);   /* F6: o diálogo cobre a lista (texto-apps) */
         zonas_limpa();
-        double cw = W - 40 < 520 ? W - 40 : 520, chh = 190, cx = (W - cw) / 2, cy = (H - chh) / 2;
-        est_cartao(cr, cx, cy, cw, chh, 0);
+        double cw = W - 40 < 520 ? W - 40 : 520;
         char t[120]; snprintf(t, sizeof t, _n("Apagar %d texto do histórico?", "Apagar os %d textos do histórico?", n), n);
-        est_cor(cr, T.texto, 1); est_texto(cr, t, cx + 20, cy + 42, 18, 1, 0, cw - 40);
-        est_cor(cr, T.texto2, 1); est_texto(cr, _("A área de transferência também fica vazia."), cx + 20, cy + 70, 14, 0, 0, cw - 40);
+        const char *sub = _("A área de transferência também fica vazia.");
+        double e1 = (linhas_de(t, cw - 40, 18, 1, 3) - 1) * est_entrelinha(18), e2 = (linhas_de(sub, cw - 40, 14, 0, 3) - 1) * est_entrelinha(14);
+        double chh = 190 + (kf - 1) * 70 + e1 + e2, cx = (W - cw) / 2, cy = (H - chh) / 2;   /* F6: o cartão cresce com o texto */
+        est_cartao(cr, cx, cy, cw, chh, 0);
+        est_cor(cr, T.texto, 1); frase(t, cx + 20, cy + 42 * kf, cw - 40, 18, 1, 3, 0);
+        est_cor(cr, T.texto2, 1); frase(sub, cx + 20, cy + 70 * kf + e1, cw - 40, 14, 0, 3, 0);
         double bw = (cw - 3 * 16) / 2, yb = cy + chh - 76;
         est_botao(cr, cx + 16, yb, bw, 58, _("Apagar"), T.perigo, 16); zona(cx + 16, yb, bw, 58, Z_SIM);
         est_botao(cr, cx + 32 + bw, yb, bw, 58, _("Cancelar"), T.texto2, 16); zona(cx + 32 + bw, yb, bw, 58, Z_NAO);
     }
-    cairo_pop_group_to_source(cr); cairo_paint(cr); cairo_surface_flush(sup); XFlush(d);
+    cairo_pop_group_to_source(cr); cairo_paint(cr); cairo_surface_flush(sup); if (d) XFlush(d);
     publica();
 }
 
@@ -203,6 +214,19 @@ static int toque(int z) {   /* 1 = fechar o painel */
 
 static void ao_sinal(int s) { (void)s; sair = 1; }
 int main(void) {
+    EST_TEXTO_RESPONSIVO = 1;   /* F6 (24/12): rótulos com limite abreviam / "…" em vez de encolher sem fim */
+    if (getenv("COPIADOS_PNG")) {   /* prévia sem X (F6, 24/12): COPIADOS_TELA=0 lista | 1 confirmação | 2 vazio */
+        tema_carrega(); idioma_inicia("copiados");
+        if (getenv("COPIADOS_W")) W = atoi(getenv("COPIADOS_W"));
+        if (getenv("COPIADOS_H")) H = atoi(getenv("COPIADOS_H"));
+        sup = cairo_image_surface_create(CAIRO_FORMAT_RGB24, W, H); cr = cairo_create(sup);
+        int t = getenv("COPIADOS_TELA") ? atoi(getenv("COPIADOS_TELA")) : 0;
+        static const char *ex[] = {"Rua das Laranjeiras, 1234, apto 56 — Bairro Jardim Botânico, Rio de Janeiro, RJ, CEP 22240-003", "https://brisa.app/ajuda", "Lembrar de comprar pão\ne leite"};
+        if (t != 2) for (int i = 0; i < 3; i++) { txt[n] = strdup(ex[i]); idade[n] = 30 + i * 4000; n++; }
+        if (n) atual = strdup(ex[0]);
+        dlg = t == 1;
+        desenha(); cairo_surface_write_to_png(sup, getenv("COPIADOS_PNG")); return 0;
+    }
     if (!(d = XOpenDisplay(NULL))) { fprintf(stderr, "copiados: sem DISPLAY\n"); return 1; }
     tema_carrega();
     if (est_ja_aberto(d, "copiados")) return 0;

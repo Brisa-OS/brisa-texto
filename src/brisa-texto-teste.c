@@ -272,16 +272,17 @@ static void tapa_brisa(XImage *a, XImage *base, int ox, int oy) {
 typedef struct { int x0, y0, x1, y1, ok; } Caixa;   /* x1/y1 exclusivos */
 /* caixa do que mudou: por fileira, a maior faixa contínua de pixels diferentes (≥ 6 px; o cursor de 1 px e restos
    soltos não contam); só = 1 fica com o maior bloco de fileiras seguidas (uma linha de texto) */
+static int dif_larg;   /* > 0: só as colunas [0, dif_larg) contam (leafpad: sem a barra de rolagem) */
 static Caixa diferenca2(XImage *a, XImage *b, int ox, int oy, int so) {
-    Caixa c = {1 << 30, 1 << 30, -1, -1, 0}; int bpp = a->bits_per_pixel / 8;
+    Caixa c = {1 << 30, 1 << 30, -1, -1, 0}; int bpp = a->bits_per_pixel / 8, larg = dif_larg > 0 && dif_larg < a->width ? dif_larg : a->width;
     if (a->bytes_per_line != b->bytes_per_line) return c;
     int *e0 = calloc(a->height, sizeof *e0), *e1 = calloc(a->height, sizeof *e1);
     for (int r = 0; r < a->height; r++) {
         e0[r] = -1;
         const unsigned char *pa = (unsigned char *)a->data + r * a->bytes_per_line, *pb = (unsigned char *)b->data + r * b->bytes_per_line;
-        if (!memcmp(pa, pb, a->width * bpp)) continue;
+        if (!memcmp(pa, pb, larg * bpp)) continue;
         int e = -1, dd = -1, ce = -1, cd = -1;
-        for (int x = 0; x < a->width; x++) {
+        for (int x = 0; x < larg; x++) {
             if (!memcmp(pa + x * bpp, pb + x * bpp, bpp)) continue;
             if (ce >= 0 && x - cd <= 3) cd = x; else ce = cd = x;
             if (cd - ce > dd - e) { e = ce; dd = cd; }
@@ -353,7 +354,16 @@ static int alca(int k, int *cx, int *cy, int *px, int *py) {
 /* arrasta a alça k para que a ponta fique em (tx, ty) (ty = base da linha) */
 static int arrasta_alca(int k, int tx, int ty) {
     int cx, cy, px, py; if (!alca(k, &cx, &cy, &px, &py)) return 0;
-    arrasto(cx, cy, cx + (tx - px), cy + (ty - py), 700, 150); ms(900); return 1;
+    arrasto(cx, cy, cx + (tx - px), cy + (ty - py), 700, 150);
+    /* 25/12: espera as alças e a barra voltarem (até 3 s) em vez de 0,9 s fixos: na alça por teclado o daemon ainda
+       anda com a ponta até o dedo depois de soltar (Shift+setas conferidas na tela, ~0,2–0,3 s cada) e, com o tablet
+       ocupado, passava de 0,9 s; o teste olhava antes e dava "faltam alças" com a seleção certa (L5, X2) */
+    ms(300);
+    for (int t = 0; t < 30; t++) {
+        if (acha_nome("brisa-texto alça 0", NULL) && acha_nome("brisa-texto alça 1", NULL) && acha_nome("brisa-texto barra", NULL)) break;
+        ms(100);
+    }
+    ms(400); return 1;
 }
 /* toca um botão da barra pela ação (A_TUDO = 1 no brisa-texto) */
 static int toca_barra(int acao) {
@@ -363,6 +373,47 @@ static int toca_barra(int acao) {
     char *s = (char *)v; int a, x, y, w, h, ok = 0;
     while (s && *s) { if (sscanf(s, "%d %d %d %d %d", &a, &x, &y, &w, &h) == 5 && a == acao) { toque(x + w / 2, y + h / 2); ok = 1; break; } s = strchr(s, '\n'); if (s) s++; }
     XFree(v); return ok;
+}
+/* 25/12 (menu de texto, docs/36): confere a barra — ações certas para o estado (Recortar/Selecionar tudo só fora do
+   terminal; Selecionar tudo some depois de feito; Colar só com algo na área de transferência), alvos ≥ 36 px, tudo
+   dentro da tela, sem cobrir a seleção (acima dela; abaixo só quando não cabe em cima). sel = caixa da seleção na tela
+   (sem caixa: não confere a posição). Ações do brisa-texto: 0 palavra, 1 tudo, 2 copiar, 3 recortar, 4 colar, 5 mais. */
+static void confere_barra(const char *id, const char *desc, int term, int ja_tudo, Caixa sel) {
+    char motivo[400] = ""; int ok = 1, tem[6] = {0}, nb = 0, menor = 999;
+    Jan j; int achou = acha_nome("brisa-texto barra", &j);
+    Atom tipo; int fmt; unsigned long n, resto; unsigned char *v = NULL;
+    int W = DisplayWidth(d, DefaultScreen(d)), H = DisplayHeight(d, DefaultScreen(d));
+    int colar = XGetSelectionOwner(d, XInternAtom(d, "CLIPBOARD", False)) != None;
+    if (!achou || XGetWindowProperty(d, j.w, BOTOES_ATOM, 0, 256, False, XA_STRING, &tipo, &fmt, &n, &resto, &v) != Success || !v) {
+        ok = 0; snprintf(motivo, sizeof motivo, " barra ou botões não achados;");
+    } else {
+        char *l = (char *)v; int a, x, y, w, h;
+        while (l && *l) {
+            if (sscanf(l, "%d %d %d %d %d", &a, &x, &y, &w, &h) == 5) {
+                nb++; if (a >= 0 && a < 6) tem[a] = 1;
+                if (w < menor) menor = w;
+                if (h < menor) menor = h;
+                if (x < 0 || y < 0 || x + w > W || y + h > H) { ok = 0; snprintf(motivo + strlen(motivo), sizeof motivo - strlen(motivo), " botão %d fora da tela (%d,%d %dx%d);", a, x, y, w, h); }
+            }
+            l = strchr(l, '\n'); if (l) l++;
+        }
+        XFree(v);
+        if (menor < 36) { ok = 0; snprintf(motivo + strlen(motivo), sizeof motivo - strlen(motivo), " alvo de %d px (< 36);", menor); }
+        if (!tem[2]) { ok = 0; strncat(motivo, " sem Copiar;", sizeof motivo - strlen(motivo) - 1); }
+        if (tem[3] == term) { ok = 0; strncat(motivo, term ? " Recortar no terminal;" : " sem Recortar;", sizeof motivo - strlen(motivo) - 1); }
+        if (tem[1] != (!term && !ja_tudo)) { ok = 0; strncat(motivo, tem[1] ? " Selecionar tudo sobrando;" : " sem Selecionar tudo;", sizeof motivo - strlen(motivo) - 1); }
+        if (tem[4] != colar) { ok = 0; strncat(motivo, colar ? " sem Colar (há o que colar);" : " Colar sem nada para colar;", sizeof motivo - strlen(motivo) - 1); }
+        if (sel.ok) {
+            int acima = j.y + j.ht <= sel.y0 + 2, abaixo = j.y >= sel.y1 - 2;
+            if (!acima && !abaixo) { ok = 0; snprintf(motivo + strlen(motivo), sizeof motivo - strlen(motivo), " barra cobre a seleção (barra y %d–%d, seleção y %d–%d);", j.y, j.y + j.ht, sel.y0, sel.y1); }
+            else if (!acima && sel.y0 - j.ht - 12 >= 2) { ok = 0; snprintf(motivo + strlen(motivo), sizeof motivo - strlen(motivo), " abaixo com espaço em cima (seleção y %d);", sel.y0); }
+            snprintf(motivo + strlen(motivo), sizeof motivo - strlen(motivo), "%s", ok ? (acima ? " acima" : " abaixo") : "");
+        }
+    }
+    anota("%-4s %s  %s: %d botões, menor alvo %d px, barra %dx%d em %d,%d (tela %dx%d; colar %s)%s%s\n", id, ok ? "PASSOU" : "FALHOU", desc,
+          nb, menor == 999 ? 0 : menor, achou ? j.wd : 0, achou ? j.ht : 0, achou ? j.x : 0, achou ? j.y : 0, W, H, colar ? "sim" : "não", ok ? "" : " —", motivo);
+    if (ok) n_ok++; else n_falha++;
+    char nm[64]; snprintf(nm, sizeof nm, "%s-%s", id, ok ? "ok" : "falha"); salva_png(nm); passo_n++;
 }
 /* mede o desvio do toque virtual: toca (x, y) e lê o ponteiro do X */
 static void calibra_em(int x, int y) {
@@ -391,6 +442,9 @@ static void teste_leafpad(void) {
     char *av[] = {"leafpad", DIRT "/texto.txt", NULL}; pid_t pid = lanca(av);
     Jan jl; if (!espera_janela("leafpad", ja, nja, &jl, 15000)) { anota("ERRO: o leafpad não abriu\n"); n_falha++; return; }
     anota("leafpad: janela %dx%d em %d,%d\n", jl.wd, jl.ht, jl.x, jl.y);
+    /* 25/12: a barra de rolagem (~20 px à direita) muda de desenho entre a foto de antes e a de depois (retrato): na
+       mesma faixa de fileiras do realce ela esticava a caixa até a borda (L9 em retrato: «visto 88–473») */
+    dif_larg = jl.wd - 32;
     XSetInputFocus(d, jl.w, RevertToParent, CurrentTime); XSync(d, False); ms(300);
     /* ajuste do toque: um toque na parte vazia do texto (só põe o cursor lá) */
     calibra_em(jl.x + jl.wd / 2, jl.y + jl.ht - 40);
@@ -421,6 +475,7 @@ static void teste_leafpad(void) {
         /* L1: toque longo na palavra («gama»: longe da borda esquerda, que o toque não alcança com a alça) */
         segura(centro_x(cx_pal[GAMA]), centro_y(cx_pal[GAMA]), 1100); ms(1400);
         confere("L1", "toque longo em «gama»", "gama", 0, cx_pal[GAMA], VISTO(), 1, NULL, NULL);
+        confere_barra("B1", "barra depois do toque longo (editor)", 0, 0, cx_pal[GAMA]);
         /* L2: alça do fim até o fim de «delta» (alvo 1 px dentro da última letra) */
         arrasta_alca(1, cx_pal[DELTA].x1 - 1, BASE_Y(cx_pal[DELTA]));
         confere("L2", "alça do fim → fim de «delta»", "gama delta", 0, une(cx_pal[GAMA], cx_pal[DELTA]), VISTO(), 1, NULL, NULL);
@@ -436,6 +491,7 @@ static void teste_leafpad(void) {
         /* L6: Selecionar tudo pela barra */
         int tb = toca_barra(1); ms(900);
         confere("L6", tb ? "barra → Selecionar tudo" : "barra → Selecionar tudo (botão não achado)", NULL, 0, nenhuma, VISTO(), 1, sel_completa, "esperado o texto todo");
+        confere_barra("B2", "barra depois de Selecionar tudo (sem «Selecionar tudo»)", 0, 1, nenhuma);
         /* L7: tocar fora (abaixo do texto) */
         toque(jl.x + jl.wd / 2, jl.y + jl.ht - 40); ms(700);
         confere("L7", "tocar fora", NULL, 1, nenhuma, VISTO(), 0, NULL, NULL);
@@ -454,7 +510,7 @@ static void teste_leafpad(void) {
         confere("L10", "toque longo + arrastar de «kapa» a «lambda»", NULL, 0, nenhuma, VISTO(), 1, sel_kapa_lambda, "esperado um trecho de «kapa lambda» com o espaço");
         toque(jl.x + jl.wd / 2, jl.y + jl.ht - 40); ms(700);
     }
-    XDestroyImage(base);
+    XDestroyImage(base); dif_larg = 0;
     fecha_janela(jl.w, pid);
 }
 
@@ -500,6 +556,7 @@ static void teste_xterm(void) {
     #define VISTOX() ({ XImage *_a = foto(jx.x, jx.y, jx.wd, jx.ht); tapa_brisa(_a, base, jx.x, jx.y); Caixa _c = diferenca2(_a, base, jx.x, jx.y, 1); XDestroyImage(_a); _c; })
     segura(centro_x(p[1]), centro_y(p[1]), 1100); ms(1400);
     confere("X1", "toque longo em «beta»", "beta", 0, nenhuma, VISTOX(), 1, NULL, NULL);
+    confere_barra("B3", "barra no terminal (sem Recortar/Selecionar tudo)", 1, 0, p[1]);
     arrasta_alca(1, p[2].x1, p[2].y1);
     confere("X2", "alça do fim → fim de «gama»", "beta  gama", 0, nenhuma, VISTOX(), 1, NULL, NULL);
     toque(jx.x + jx.wd / 2, jx.y + jx.ht - 30); ms(700);
@@ -612,6 +669,9 @@ int main(int argc, char **argv) {
     GERENTE = XInternAtom(d, "_BRISA_TEXTO", False); BOTOES_ATOM = XInternAtom(d, "_BRISA_TEXTO_BOTOES", False);
     SEL_ATOM = XInternAtom(d, "_BRISA_TESTE_LE", False); INFO_ATOM = XInternAtom(d, "_BRISA_TESTE_INFO", False);
     if (argc > 1 && !strcmp(argv[1], "--janela")) return modo_janela();
+    if (argc > 1 && !strcmp(argv[1], "--primary")) {   /* diagnóstico: a seleção PRIMARY agora ("" = vazia ou do brisa-texto) */
+        w_eu = XCreateSimpleWindow(d, raiz, -10, -10, 1, 1, 0, 0, 0); char s[4096]; le_primary(s, sizeof s); printf("%s\n", s); return 0;
+    }
     if (argc > 6 && !strcmp(argv[1], "--arrasta")) {   /* diagnóstico: arrasto pelo toque virtual (daemon não ouve, salvo BRISA_OUVE=1) */
         rel = stderr; w_eu = XCreateSimpleWindow(d, raiz, -10, -10, 1, 1, 0, 0, 0);
         signal(SIGINT, ao_sair); signal(SIGTERM, ao_sair);
